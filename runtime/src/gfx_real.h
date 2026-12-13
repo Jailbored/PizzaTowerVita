@@ -15,6 +15,7 @@
 #define gfx_tex_create rgfx_tex_create
 #define gfx_tex_create_p8 rgfx_tex_create_p8
 #define gfx_tex_free rgfx_tex_free
+#define gfx_tex_rows_p8 rgfx_tex_rows_p8
 #define gfx_end_frame rgfx_end_frame
 #define gfx_tex_read rgfx_tex_read
 #define gfx_read_screen rgfx_read_screen
@@ -48,6 +49,7 @@ void rgfx_shutdown(void);
 int rgfx_tex_create(int w, int h, const void *rgba);
 int rgfx_tex_create_p8(int w, int h, const void *palette, const uint8_t *indices);
 void rgfx_tex_free(int tex);
+void rgfx_tex_rows_p8(int tex, int y, int h, uint8_t *rows);
 void rgfx_end_frame(void);
 void rgfx_tex_read(int tex, int x, int y, int w, int h, void *rgba);
 void rgfx_read_screen(int w, int h, void *rgba);

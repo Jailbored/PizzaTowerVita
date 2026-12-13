@@ -351,6 +351,11 @@ int main(int argc, char **argv)
 				if (second >= 0) input_set_key(second, down);
 				if (down && ev.key.keysym.sym == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT))
 					plat_fullscreen(!g_fullscreen);
+			} else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+				int ww, wh;
+				SDL_GetWindowSize(SDL_GetWindowFromID(ev.button.windowID), &ww, &wh);
+				if (ww > 0 && wh > 0)
+					input_mouse_press((double)ev.button.x / ww, (double)ev.button.y / wh);
 			} else if (ev.type == SDL_CONTROLLERDEVICEADDED) {
 				if (!no_pads)
 					pad_open(ev.cdevice.which);

@@ -23,6 +23,7 @@ int gfx_tex_create_p8_owned(int w, int h, void *buf)
 	return t;
 }
 void gfx_tex_free(int tex) { (void)tex; }
+void gfx_tex_rows_p8(int tex, int y, int h, uint8_t *rows) { (void)tex; (void)y; (void)h; free(rows); }
 void gfx_end_frame(void) {}
 void gfx_tex_read(int tex, int x, int y, int w, int h, void *rgba)
 {

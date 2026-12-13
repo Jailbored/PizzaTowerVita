@@ -19,7 +19,7 @@ SDL2 = os.environ.get('SDL2_DIR', r'C:\Code\Builder\runtime\third_party\SDL2-2.3
 
 CORE = ['value.c', 'data.c', 'vm.c', 'instance.c', 'builtins.c', 'builtins_vars.c',
         'builtins_core.c', 'builtins_game.c', 'draw.c', 'bzip2.c', 'collision.c', 'particles.c', 'pack.c', 'prof.c', 'prof_thread.c', 'levelselect.c', 'native.c',
-        'aot_load.c', 'codefile.c', 'audio.c', 'audio_vorbis.c', 'audio_fx.c']
+        'aot_load.c', 'codefile.c', 'audio.c', 'audio_vorbis.c', 'audio_fx.c', 'png.c', 'ttf.c']
 POISON = 'poison' in sys.argv[1:]
 QOI = os.path.join(HERE, '..', 'tools', 'qoi.c')
 

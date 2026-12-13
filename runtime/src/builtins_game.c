@@ -287,6 +287,12 @@ static void shape_list(VM *vm, RValue *ret, RValue target, bool notme, int kind,
 	free(hits);
 }
 
+bool inst_has_point(VM *vm, Instance *in, double x, double y)
+{
+	double c[2] = { x, y };
+	return collision_shape(vm, rv_real(in->id), false, SH_POINT, c, true, NULL, NULL) != NULL;
+}
+
 BI(position_meeting)
 {
 	UNUSED;
@@ -770,6 +776,17 @@ void input_set_key(int key, bool down)
 	}
 }
 
+/* the left mouse button or a touch, as a place in the window (0..1); see mouse_events (instance.c) */
+bool g_mouse_pressed;
+double g_mouse_wx, g_mouse_wy;
+
+void input_mouse_press(double wx, double wy)
+{
+	g_mouse_pressed = true;
+	g_mouse_wx = wx;
+	g_mouse_wy = wy;
+}
+
 /* Gamepads: slots 0-3 (XInput-style). Buttons are GameMaker's gp_* constants
  * (gp_face1 = 32769 ... gp_padr = 32784), axes gp_axislh..gp_axisrv = 32785..32788. */
 #define PAD_SLOTS 4
@@ -1077,8 +1094,8 @@ const Builtin game_builtins[] = {
 	REG(layer_tilemap_get_id), REG(tilemap_get_at_pixel), REG(tilemap_set_at_pixel), REG(tilemap_get),
 	REG(tilemap_get_cell_x_at_pixel), REG(tilemap_get_cell_y_at_pixel), REG(tilemap_get_tile_width),
 	REG(tilemap_get_tile_height), REG(tilemap_get_tileset), REG(tile_get_index), REG(tile_set_empty),
-	{ "font_add", bi_zero }, { "font_add_enable_aa", bi_nothing },
-	{ "sprite_add", bi_minus_one }, { "sprite_duplicate", bi_minus_one }, REG(application_get_position),
+	
+	{ "sprite_duplicate", bi_minus_one }, REG(application_get_position),
 	{ "texturegroup_get_textures", bi_texturegroup_get_textures },
 	/* particles: not drawn yet */
 	REG(display_get_width), REG(display_get_height), REG(display_get_dpi_x), REG(window_get_caption),

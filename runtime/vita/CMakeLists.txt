@@ -13,14 +13,14 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Pizza Tower")
 set(VITA_TITLEID  "PZTW00001")
-set(VITA_VERSION  "01.00")
+set(VITA_VERSION  "01.10")
 set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")   # extended memory mode
 
 set(SRC ${CMAKE_SOURCE_DIR}/../src)
 set(SOURCES
   ${SRC}/value.c ${SRC}/data.c ${SRC}/vm.c ${SRC}/instance.c ${SRC}/builtins.c ${SRC}/builtins_vars.c
   ${SRC}/builtins_core.c ${SRC}/builtins_game.c ${SRC}/draw.c ${SRC}/bzip2.c ${SRC}/collision.c
-  ${SRC}/particles.c ${SRC}/pack.c ${SRC}/prof.c ${SRC}/prof_thread.c ${SRC}/levelselect.c ${SRC}/native.c ${SRC}/gfx_gl.c ${SRC}/gfx_mt.c ${SRC}/codefile.c ${SRC}/aot_load.c ${SRC}/audio.c ${SRC}/audio_vorbis.c ${SRC}/audio_fx.c ${SRC}/main_vita.c
+  ${SRC}/particles.c ${SRC}/pack.c ${SRC}/prof.c ${SRC}/prof_thread.c ${SRC}/levelselect.c ${SRC}/native.c ${SRC}/gfx_gl.c ${SRC}/gfx_mt.c ${SRC}/codefile.c ${SRC}/aot_load.c ${SRC}/audio.c ${SRC}/audio_vorbis.c ${SRC}/audio_fx.c ${SRC}/png.c ${SRC}/ttf.c ${SRC}/main_vita.c
   ${CMAKE_SOURCE_DIR}/../../tools/qoi.c ${CMAKE_SOURCE_DIR}/linkpad.c)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon")
@@ -34,6 +34,7 @@ set_source_files_properties(${SRC}/audio.c ${SRC}/audio_vorbis.c PROPERTIES COMP
 # as the sound (bellcollect, kashingcombo, myea "crunchy"/"sharp" on the console; the x86 build
 # with the same flags was fine). Found by dumping bakes from Vita3K (a "bakedump" file).
 set_source_files_properties(${SRC}/audio_fx.c PROPERTIES COMPILE_FLAGS "-O3")
+set_source_files_properties(${SRC}/png.c PROPERTIES COMPILE_FLAGS "-O3")
 target_include_directories(pizzatower PRIVATE ${SRC} ${CMAKE_BINARY_DIR})   # linkpad.h (build.sh)
 # Prefer the splash-free vitaGL from vitagl.sh (Vita3K rejects the stock splash's second GXM context).
 if(EXISTS "$ENV{HOME}/vitagl-nosplash/libvitaGL.a")

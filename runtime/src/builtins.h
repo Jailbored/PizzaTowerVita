@@ -53,6 +53,7 @@ void dsmap_put(int id, RValue key, RValue val);   /* takes ownership of both */
 extern bool g_key_down[256], g_key_pressed[256], g_key_released[256];
 void input_set_key(int key, bool down);
 void input_end_frame(void);
+void input_mouse_press(double wx, double wy);   /* left button or touch, 0..1 across the window */
 void input_pad_connect(int slot, bool connected);
 void input_pad_button(int slot, int button, bool down);   /* button = GameMaker gp_* constant */
 void input_pad_axis(int slot, int axis, double v);        /* axis = gp_axislh .. gp_axisrv */

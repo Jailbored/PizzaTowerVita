@@ -22,7 +22,9 @@ Saves are stored in `ux0:data/PizzaTower/saves` (PC saves can be imported to her
 
 ## Gameplay
 - A full overclock is required (500Mhz CPU and 200Mhz GPU) for ideal performance. Most rooms are able to reach a relatively smooth 60fps, with some exceptions (most notably the Pillar John room in Pizzascare).
-- PS TV support is implemented, with support for the extra buttons on standard controllers. Swap Mode supports up to 2 controllers at once.
+- PS TV support is implemented, with support for the extra buttons on standard controllers. Swap Mode supports up to 2 controllers at once. Rumble works on controllers that have it and can be turned off in Options > Game.
+- All of the game's languages are supported. Pick one in Options > Game from the title screen.
+- Touching Peppino on the title screen hits him, like clicking on him does on PC.
 
 ## What is in here
 

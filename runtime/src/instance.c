@@ -1331,6 +1331,44 @@ static void keyboard_events(VM *vm)
 	if (any_released) event_for_all(vm, EV_KEYRELEASE, 1);
 }
 
+/* Mouse "left pressed" events, the only kind the game has: clicking the character on the title
+ * screen hits him. mouse_x and mouse_y are only set for the event itself: nothing else here
+ * has a pointer, and the game's window code should keep seeing one that never moves. */
+extern bool g_mouse_pressed;
+extern double g_mouse_wx, g_mouse_wy, g_mouse_x, g_mouse_y;
+bool inst_has_point(VM *vm, Instance *in, double x, double y);   /* builtins_game.c */
+
+static void mouse_events(VM *vm)
+{
+	if (!g_mouse_pressed)
+		return;
+	g_mouse_pressed = false;
+	double x, y, w, h;
+	if (!view_rect(0, &x, &y, &w, &h)) {
+		x = y = 0;
+		w = 960;
+		h = 540;
+	}
+	double mx = x + g_mouse_wx * w, my = y + g_mouse_wy * h, ox = g_mouse_x, oy = g_mouse_y;
+	GMObject **list;
+	int n = inst_collect(vm, rv_int(-3), &list);
+	for (int i = 0; i < n; i++) {
+		Instance *in = (Instance *)list[i];
+		if (in->destroyed || !in->active || find_event_code_hashed(vm, in->object_index, EV_MOUSE, 4, NULL) < 0 ||
+		    !inst_has_point(vm, in, mx, my))
+			continue;
+		GMObject *oo = vm->other;
+		vm->other = (GMObject *)in;
+		g_mouse_x = mx;
+		g_mouse_y = my;
+		event_perform(vm, in, in->object_index, EV_MOUSE, 4);
+		g_mouse_x = ox;
+		g_mouse_y = oy;
+		vm->other = oo;
+	}
+	free(list);
+}
+
 /* GameMaker changes room as soon as the event stage that asked for it is over: the later
  * step stages of that frame do not run in the old room. Pizza Tower relies on it. The rank
  * screen's alarm puts the player back at the hub gate and sets `room`. The player's step
@@ -1456,6 +1494,9 @@ void game_frame(VM *vm)
 
 	prof_stage(PS_STEP);
 	keyboard_events(vm);
+	if (room_change_now(vm))
+		goto draw;
+	mouse_events(vm);
 	if (room_change_now(vm))
 		goto draw;
 	lsel_pre_step(vm);

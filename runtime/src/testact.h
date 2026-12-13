@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { ACT_GOTO, ACT_DESTROY, ACT_CREATE, ACT_MOVE, ACT_SETGLOBAL, ACT_SETVAR, ACT_KEY, ACT_LIST, ACT_SWITCHCHAR };
+enum { ACT_GOTO, ACT_DESTROY, ACT_CREATE, ACT_MOVE, ACT_SETGLOBAL, ACT_SETVAR, ACT_KEY, ACT_LIST, ACT_SWITCHCHAR, ACT_CLICK };
 typedef struct { int kind, frame, hold; char name[96]; double x, y; char val[96]; } TestAct;
 
 static void run_act(VM *vm, const TestAct *a)
@@ -24,6 +24,10 @@ static void run_act(VM *vm, const TestAct *a)
 	}
 	if (a->kind == ACT_SWITCHCHAR) {   /* --switchchar x@FRAME: the Vita's L button */
 		dbg_switch_char(vm);
+		return;
+	}
+	if (a->kind == ACT_CLICK) {   /* --click x@FRAME:X,Y (0..1 across the screen) */
+		input_mouse_press(a->x, a->y);
 		return;
 	}
 	if (a->kind == ACT_GOTO) {
@@ -135,7 +139,7 @@ static bool testact_parse(int argc, char **argv, int *i, TestAct *acts, int *nac
 	static const struct { const char *opt; int kind; } opts[] = {
 		{ "--goto", ACT_GOTO }, { "--destroy", ACT_DESTROY }, { "--create", ACT_CREATE },
 		{ "--move", ACT_MOVE }, { "--setglobal", ACT_SETGLOBAL }, { "--setvar", ACT_SETVAR },
-		{ "--vkey", ACT_KEY }, { "--list", ACT_LIST }, { "--switchchar", ACT_SWITCHCHAR },
+		{ "--vkey", ACT_KEY }, { "--list", ACT_LIST }, { "--switchchar", ACT_SWITCHCHAR }, { "--click", ACT_CLICK },
 	};
 	int kind = -1;
 	for (int k = 0; k < (int)(sizeof opts / sizeof opts[0]); k++)

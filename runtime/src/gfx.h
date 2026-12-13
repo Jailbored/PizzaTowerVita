@@ -25,6 +25,9 @@ int gfx_tex_create(int w, int h, const void *rgba);
 /* 8-bit paletted texture: 256 RGBA8 palette entries and w*h indices */
 int gfx_tex_create_p8(int w, int h, const void *palette, const uint8_t *indices);
 void gfx_tex_free(int tex);
+/* writes whole rows of a paletted texture; `rows` (malloc'd, w * h indices) is handed over.
+ * Pixels already drawn with must stay the same: the GPU may still be reading them. */
+void gfx_tex_rows_p8(int tex, int y, int h, uint8_t *rows);
 void gfx_end_frame(void);   /* once per presented frame (deferred frees) */
 /* diagnostics: the native step in progress (read by the Vita watchdog), or NULL */
 extern const char *volatile g_diag_where;

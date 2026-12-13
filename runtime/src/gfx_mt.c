@@ -48,7 +48,7 @@ volatile int g_gfx_rt;
 #define MAX_PUB 16384
 
 enum {
-	OP_WRAP, OP_TEX_CREATE, OP_TEX_CREATE_P8, OP_TEX_FREE, OP_TARGET_CREATE, OP_END_FRAME, OP_SET_TARGET,
+	OP_WRAP, OP_TEX_CREATE, OP_TEX_CREATE_P8, OP_TEX_ROWS_P8, OP_TEX_FREE, OP_TARGET_CREATE, OP_END_FRAME, OP_SET_TARGET,
 	OP_VIEWPORT, OP_PROJECTION, OP_CLEAR, OP_BLEND, OP_FILTER, OP_COLORMASK, OP_ALPHATEST, OP_DRAW, OP_FLUSH,
 	OP_SHADER_USE, OP_UNIFORM_F, OP_UNIFORM_FARRAY, OP_UNIFORM_I, OP_SET_SAMPLER, OP_SET_CACHEABLE,
 	OP_FRAME_DONE, OP_PRESENT, OP_CALL, OP_QUIT,
@@ -175,6 +175,11 @@ static void rt_exec(Hdr *h)
 		pub2real[c->pub] = rgfx_tex_create_p8(c->w, c->h2, c->data, (const uint8_t *)c->data + 1024);
 		if (c->owned)
 			free(c->data);
+		break;
+	}
+	case OP_TEX_ROWS_P8: {
+		CTexCreate *c = (CTexCreate *)h;   /* w: the first row */
+		rgfx_tex_rows_p8(real_of(c->pub), c->w, c->h2, c->data);
 		break;
 	}
 	case OP_TARGET_CREATE: {
@@ -403,6 +408,25 @@ int gfx_tex_create_p8(int w, int h, const void *palette, const uint8_t *indices)
 
 int gfx_tex_create_owned(int w, int h, void *rgba) { return tex_create(OP_TEX_CREATE, w, h, rgba, 1); }
 int gfx_tex_create_p8_owned(int w, int h, void *buf) { return tex_create(OP_TEX_CREATE_P8, w, h, buf, 1); }
+
+void gfx_tex_rows_p8(int tex, int y, int h, uint8_t *rows)
+{
+	if (!active) {
+		rgfx_tex_rows_p8(tex, y, h, rows);
+		return;
+	}
+	if (tex <= 0 || tex >= MAX_PUB) {
+		free(rows);
+		return;
+	}
+	REC(CTexCreate, OP_TEX_ROWS_P8);
+	c->pub = tex;
+	c->w = y;
+	c->h2 = h;
+	c->data = rows;
+	c->owned = 1;
+	rec_end(c);
+}
 
 int gfx_target_create(int w, int h)
 {

@@ -599,6 +599,34 @@ int gfx_tex_create_p8(int w, int h, const void *palette, const uint8_t *indices)
 }
 #endif
 
+void gfx_tex_rows_p8(int tex, int y, int h, uint8_t *rows)
+{
+	Tex *t = tex > 0 && tex < MAX_TEX && texs[tex].used ? &texs[tex] : NULL;
+	if (t && y >= 0 && h > 0 && y + h <= t->h) {
+#ifdef PT_VITA
+		if (t->gdata && t->pal) {
+			size_t stride = ((size_t)t->w + 7) & ~(size_t)7;
+			for (int j = 0; j < h; j++)
+				sceClibMemcpy((uint8_t *)t->gdata + (size_t)(y + j) * stride, rows + (size_t)j * t->w, (size_t)t->w);
+		}
+#else
+		uint32_t *px = t->pc_idx && t->pc_pal ? malloc((size_t)t->w * t->h * 4) : NULL;
+		if (px) {
+			memcpy(t->pc_idx + (size_t)y * t->w, rows, (size_t)h * t->w);
+			const uint32_t *pal = (const uint32_t *)t->pc_pal;
+			for (size_t i = 0, n = (size_t)t->w * t->h; i < n; i++)
+				px[i] = pal[t->pc_idx[i]];
+			gfx_flush();
+			pglBindTexture(GL_TEXTURE_2D, t->tex);
+			pglTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+			batch_tex = -1;
+			free(px);
+		}
+#endif
+	}
+	free(rows);
+}
+
 /* P8 -> RGBA8 on the CPU (the PC path; on the Vita only with g_p8_expand) */
 static int p8_expand(int w, int h, const void *palette, const uint8_t *indices)
 {

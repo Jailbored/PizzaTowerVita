@@ -27,6 +27,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/message_dialog.h>
 #include <psp2/power.h>
+#include <psp2/touch.h>
 #include <psp2/sysmodule.h>
 #include <math.h>
 #include <stdarg.h>
@@ -413,12 +414,83 @@ static void poll_keyboard(int frame)
 		hid_report(&keys, rep[i].modifiers[0], rep[i].keycodes);
 }
 
+/* Rumble, for the controllers of a PS TV (the handheld has no motors). The game sets the
+ * strength of both motors every frame. It is passed on when it changes, and again twice a
+ * second while a motor runs. When the game stops setting it (it is not running), the motors stop. */
+static struct { SceCtrlActuator want, sent; int port, age, resend; } rumble[2];
+
+static void rumble_set(int slot, double l, double r)
+{
+	if (slot < 0 || slot > 1)
+		return;
+	double v[2] = { l, r };
+	for (int i = 0; i < 2; i++)
+		v[i] = v[i] > 0 ? v[i] < 1 ? v[i] : 1 : 0;
+	rumble[slot].want.large = (unsigned char)(v[0] * 255);   /* left: the strong motor */
+	rumble[slot].want.small = (unsigned char)(v[1] * 255);
+	rumble[slot].age = 0;
+}
+
+static void rumble_update(int slot, int port)   /* port 0 = no controller with motors */
+{
+	if (rumble[slot].port != port) {
+		rumble[slot].port = port;
+		memset(&rumble[slot].sent, 0, sizeof rumble[slot].sent);
+	}
+	if (!port)
+		return;
+	if (++rumble[slot].age > 15)
+		memset(&rumble[slot].want, 0, sizeof rumble[slot].want);
+	SceCtrlActuator *w = &rumble[slot].want, *s = &rumble[slot].sent;
+	bool on = w->small || w->large;
+	if (w->small == s->small && w->large == s->large && !(on && ++rumble[slot].resend >= 30))
+		return;
+	rumble[slot].resend = 0;
+	int r = sceCtrlSetActuator(port, w);
+	*s = *w;
+	static bool logged;   /* once, to see on the console that it is accepted */
+	if (!logged) {
+		logged = true;
+		fprintf(stderr, "[input] rumble on port %d: %d, %d (0x%08x)\n", port, w->small, w->large, (unsigned)r);
+	}
+}
+
+static void rumble_stop(void)
+{
+	for (int i = 0; i < 2; i++) {
+		memset(&rumble[i].want, 0, sizeof rumble[i].want);
+		rumble_update(i, rumble[i].port);
+	}
+}
+
+/* the front touch screen: a new touch is a mouse click (the title screen's character) */
+static void poll_touch(void)
+{
+	static uint32_t down[SCE_TOUCH_MAX_REPORT], ndown;
+	SceTouchData t;
+	memset(&t, 0, sizeof t);
+	if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1) < 0)
+		return;
+	uint32_t n = t.reportNum < SCE_TOUCH_MAX_REPORT ? t.reportNum : SCE_TOUCH_MAX_REPORT;
+	for (uint32_t i = 0; i < n; i++) {
+		bool held = false;
+		for (uint32_t k = 0; k < ndown; k++)
+			held |= down[k] == t.report[i].id;
+		if (!held)
+			input_mouse_press(t.report[i].x / 1920.0, t.report[i].y / 1088.0);
+	}
+	for (uint32_t i = 0; i < n; i++)
+		down[i] = t.report[i].id;
+	ndown = n;
+}
+
 static void poll_input(void)
 {
 	static unsigned prev[2];
 	static bool first[2] = { true, true }, second;
 	static int port0, frames;
 	poll_keyboard(frames);
+	poll_touch();
 	if (frames++ % 30 == 0) {
 		SceCtrlPortInfo info;
 		memset(&info, 0, sizeof info);
@@ -437,6 +509,8 @@ static void poll_input(void)
 	poll_pad(0, port0, &prev[0], &first[0]);
 	if (second)
 		poll_pad(1, 2, &prev[1], &first[1]);
+	rumble_update(0, port0);
+	rumble_update(1, second ? 2 : 0);
 }
 
 static void quad(int tex, float x, float y, float w, float h, uint32_t col)
@@ -549,6 +623,7 @@ int main(void)
 
 	sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
 	sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
+	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 
 	snprintf(g_game_dir, sizeof(g_game_dir), "%s", DATA_DIR);
 	snprintf(g_save_dir, sizeof(g_save_dir), "%s", DATA_DIR);
@@ -710,6 +785,7 @@ int main(void)
 	extern VM *g_vm_for_log;
 	g_vm_for_log = vm;
 	input_pad_connect(0, true);
+	input_pad_set_rumble(rumble_set);
 	start_sound();
 	game_start(vm);
 	if (file_exists(DATA_DIR "/watchdog")) {
@@ -938,6 +1014,7 @@ int main(void)
 			PROF_SZONE_END(PZ_PERFLOG);
 		}
 	}
+	rumble_stop();
 	log_drain();
 	sceKernelExitProcess(0);
 	return 0;

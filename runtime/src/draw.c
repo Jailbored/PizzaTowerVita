@@ -9,6 +9,8 @@
 #include "builtins.h"
 #include "gfx.h"
 #include "prof.h"
+#include "png.h"
+#include "ttf.h"
 
 
 /* window state, kept current by the frontend */
@@ -32,6 +34,7 @@ typedef struct {
 	bool failed;
 	uint32_t last_use;  /* frame of the last use (pages and pack atlases) */
 	uint32_t bytes;     /* memory the loaded page takes */
+	struct BigPic *big; /* a picture from a file, kept as tiles (sprite_add) */
 } GTex;
 
 static GTex *gtex;
@@ -723,6 +726,29 @@ static void emit_quad(int tex, const double *xs, const double *ys, float u0, flo
 
 /* Draws the local rectangle (l,t)-(r,b) of a texture region, scaled, rotated
  * (degrees, counter-clockwise) and moved to (x, y). */
+/* The text layer of languages with their own fonts: the game draws text into a screen-sized
+ * surface and puts that on the screen with shd_outline (ten texture reads per pixel; about
+ * 22 ms for a full screen on the Vita, twice per frame in the pause menu). cov remembers which
+ * 8x8 squares of the surface text has touched since it was cleared, so draw_surf can leave
+ * out the empty rest: it would only add fully transparent pixels. */
+#define COV_W 128
+#define COV_H 72
+static struct { int surf; bool valid; uint8_t c[COV_H][COV_W]; } cov = { -1, false, { { 0 } } };
+static int cur_target_surf = -1;   /* -1 = window */
+
+static void cov_text(double l, double t, double r, double b)
+{
+	/* the outline reaches 2 pixels; one more for rounding */
+	int x0 = (int)floor(l - 3) >> 3, x1 = (int)ceil(r + 3) >> 3;
+	int y0 = (int)floor(t - 3) >> 3, y1 = (int)ceil(b + 3) >> 3;
+	if (x0 < 0)
+		x0 = 0;
+	if (x1 >= COV_W)
+		x1 = COV_W - 1;
+	for (int y = y0 < 0 ? 0 : y0; y <= y1 && y < COV_H && x0 <= x1; y++)
+		memset(&cov.c[y][x0], 1, (size_t)(x1 - x0 + 1));
+}
+
 static void quad_tf(int gtex_id, int sx, int sy, int sw, int sh,
                     double l, double t, double r, double b,
                     double x, double y, double xs, double ys, double rot, const uint32_t *cols)
@@ -744,6 +770,9 @@ static void quad_tf(int gtex_id, int sx, int sy, int sw, int sh,
 		px[i] = x + ax * c + ay * s;
 		py[i] = y - ax * s + ay * c;
 	}
+	if (cov.valid && cur_target_surf == cov.surf)
+		cov_text(fmin(fmin(px[0], px[1]), fmin(px[2], px[3])), fmin(fmin(py[0], py[1]), fmin(py[2], py[3])),
+		         fmax(fmax(px[0], px[1]), fmax(px[2], px[3])), fmax(fmax(py[0], py[1]), fmax(py[2], py[3])));
 	emit_quad(tex, px, py, sx / tw, sy / th, (sx + sw) / tw, (sy + sh) / th, cols);
 }
 
@@ -894,6 +923,178 @@ static void draw_nineslice(const Sprite *s, const TexItem *it, double x, double 
 		}
 }
 
+/* ---- pictures loaded from files (sprite_add): the translated pictures of lang/graphics, up to
+ * 2048x2048 each and four for a language. Whole, they would take 64 MB as RGBA. They are cut
+ * into tiles instead: an empty tile takes nothing, and one with up to 256 colours (nearly all)
+ * is stored as 8-bit indices. Each tile carries a border of its neighbours' pixels, so
+ * filtering (the game's texture filter option) shows no seams. */
+enum { BIG_T = 254 };
+typedef struct BigPic { int cols, rows, *tile; } BigPic;   /* gtex ids, 0 = empty */
+typedef struct {
+	BigPic *b;
+	int w, h, bottom;      /* bottom: picture row of the strip's last row + 1 */
+	uint32_t *strip;       /* BIG_T + 2 rows of w + 2 pixels, the first is row * BIG_T - 1 */
+	int row;
+	size_t bytes;
+} BigLoad;
+
+static int big_tile(const uint32_t *px, int stride, int w, int h, size_t *bytes)
+{
+	uint32_t pal[256] = { 0 }, keys[1024];
+	uint8_t vals[1024];
+	bool used[1024] = { false }, any = false;
+	int n = 0, tw = (w + 7) & ~7, th = (h + 7) & ~7;
+	uint8_t *buf = calloc(1, 1024 + (size_t)tw * th);
+	if (!buf)
+		return 0;
+	uint32_t last = 0;
+	int lastv = -1;
+	for (int y = 0; y < h && n <= 256; y++)
+		for (int x = 0; x < w; x++) {
+			uint32_t c = px[(size_t)y * stride + x];
+			if (lastv < 0 || c != last) {
+				uint32_t k = (c * 0x9E3779B1u) >> 22;
+				while (used[k] && keys[k] != c)
+					k = (k + 1) & 1023;
+				if (!used[k]) {
+					if (n == 256) {
+						n++;
+						break;
+					}
+					used[k] = true;
+					keys[k] = c;
+					vals[k] = (uint8_t)n;
+					pal[n++] = c;
+				}
+				if (c >> 24)
+					any = true;
+				last = c;
+				lastv = vals[k];
+			}
+			buf[1024 + (size_t)y * tw + x] = (uint8_t)lastv;
+		}
+	int g = 0;
+	if (n > 256) {
+		free(buf);
+		uint32_t *full = calloc((size_t)tw * th, 4);
+		if (!full)
+			return 0;
+		for (int y = 0; y < h; y++)
+			memcpy(full + (size_t)y * tw, px + (size_t)y * stride, (size_t)w * 4);
+		g = gfx_tex_create_owned(tw, th, full);
+		*bytes += (size_t)tw * th * 4;
+	} else if (any) {
+		memcpy(buf, pal, 1024);
+		g = gfx_tex_create_p8_owned(tw, th, buf);
+		*bytes += (size_t)tw * th + 1024;
+	} else {
+		free(buf);
+	}
+	return g ? gtex_new(tw, th, g) : 0;
+}
+
+static void big_row(void *user, int y, const uint8_t *rgba)
+{
+	BigLoad *L = user;
+	int stride = L->w + 2, at = y - (L->row * BIG_T - 1);   /* line in the strip */
+	uint32_t *d = L->strip + (size_t)at * stride;
+	memcpy(d + 1, rgba, (size_t)L->w * 4);
+	for (int x = 1; x <= L->w; x++)
+		d[x] = d[x] >> 24 ? d[x] : 0;
+	bool end = y == L->h - 1;
+	if (at != BIG_T + 1 && !end)
+		return;
+	int lines = at + 1;
+	if (end && at <= BIG_T)
+		memset(L->strip + (size_t)lines++ * stride, 0, (size_t)stride * 4);
+	for (int c = 0; c < L->b->cols; c++) {
+		int x = c * BIG_T, w = L->w - x < BIG_T ? L->w - x : BIG_T;
+		L->b->tile[L->row * L->b->cols + c] = big_tile(L->strip + x, stride, w + 2, lines, &L->bytes);
+	}
+	L->row++;
+	memmove(L->strip, L->strip + (size_t)BIG_T * stride, (size_t)stride * 2 * 4);
+	if (end && L->row < L->b->rows) {   /* the last line is the only one of its row */
+		memset(L->strip + (size_t)2 * stride, 0, (size_t)stride * 4);
+		for (int c = 0; c < L->b->cols; c++) {
+			int x = c * BIG_T, w = L->w - x < BIG_T ? L->w - x : BIG_T;
+			L->b->tile[L->row * L->b->cols + c] = big_tile(L->strip + x, stride, w + 2, 3, &L->bytes);
+		}
+		L->row++;
+	}
+}
+
+static void big_free(BigPic *b)
+{
+	for (int i = 0; i < b->cols * b->rows; i++)
+		if (b->tile[i]) {
+			gfx_tex_free(gtex[b->tile[i]].gfx);
+			gtex[b->tile[i]].gfx = 0;
+		}
+	free(b->tile);
+	free(b);
+}
+
+static BigPic *big_load(uint8_t *png, size_t len, int w, int h, size_t *bytes)
+{
+	BigPic *b = calloc(1, sizeof *b);
+	if (!b)
+		return NULL;
+	b->cols = (w + BIG_T - 1) / BIG_T;
+	b->rows = (h + BIG_T - 1) / BIG_T;
+	b->tile = calloc((size_t)b->cols * b->rows, sizeof(int));
+	BigLoad L = { .b = b, .w = w, .h = h };
+	L.strip = calloc((size_t)(w + 2) * (BIG_T + 2), 4);
+	bool ok = b->tile && L.strip && png_rows(png, len, big_row, &L);
+	free(L.strip);
+	*bytes = L.bytes;
+	if (!ok) {
+		b->cols = b->tile ? b->cols : 0;
+		big_free(b);
+		return NULL;
+	}
+	return b;
+}
+
+/* the pattern shader works out where in the sprite it is from the texture coordinates and this
+ * uniform, set for the whole picture: it is converted for each tile */
+static int spr_uvs_loc = -1;
+static float spr_uvs[4];
+
+/* the region (sx, sy, sw, sh) of the picture onto the local rectangle (l, t)-(r, b) */
+static void draw_big(const GTex *g, double sx, double sy, double sw, double sh, double l, double t, double r, double b,
+                     double x, double y, double xs, double ys, double rot, const uint32_t *cols)
+{
+	const BigPic *p = g->big;
+	if (sw <= 0 || sh <= 0 || sx < 0 || sy < 0)
+		return;
+	double fx = (r - l) / sw, fy = (b - t) / sh, W = g->w, H = g->h;
+	bool uvs = cur_shader >= 0 && spr_uvs_loc >= 0, changed = false;
+	for (int j = (int)(sy / BIG_T); j < p->rows && j * BIG_T < sy + sh; j++)
+		for (int i = (int)(sx / BIG_T); i < p->cols && i * BIG_T < sx + sw; i++) {
+			int tile = p->tile[j * p->cols + i];
+			if (!tile)
+				continue;
+			double x0 = fmax(sx, i * BIG_T), x1 = fmin(sx + sw, (i + 1) * BIG_T);
+			double y0 = fmax(sy, j * BIG_T), y1 = fmin(sy + sh, (j + 1) * BIG_T);
+			if (uvs) {
+				double tw = gtex[tile].w, th = gtex[tile].h, ox = i * BIG_T - 1, oy = j * BIG_T - 1;
+				float v[4] = { (float)((spr_uvs[0] * W - ox) / tw), (float)((spr_uvs[1] * H - oy) / th),
+				               (float)((spr_uvs[2] * W - ox) / tw), (float)((spr_uvs[3] * H - oy) / th) };
+				gfx_uniform_f(spr_uvs_loc, 4, v);
+				changed = true;
+			}
+			quad_tf(tile, (int)x0 - i * BIG_T + 1, (int)y0 - j * BIG_T + 1, (int)(x1 - x0), (int)(y1 - y0),
+			        l + (x0 - sx) * fx, t + (y0 - sy) * fy, l + (x1 - sx) * fx, t + (y1 - sy) * fy, x, y, xs, ys, rot, cols);
+		}
+	if (changed)
+		gfx_uniform_f(spr_uvs_loc, 4, spr_uvs);
+}
+
+static const GTex *big_of(const TexItem *it)
+{
+	return it->tex >= gd->npages && it->tex < ngtex && gtex[it->tex].big ? &gtex[it->tex] : NULL;
+}
+
 void draw_sprite_ext_(int spr, double sub, double x, double y, double xs, double ys, double rot,
                       uint32_t col, double alpha)
 {
@@ -909,6 +1110,11 @@ void draw_sprite_ext_(int spr, double sub, double x, double y, double xs, double
 		return;
 	}
 	double l = it->tx - s->origin_x, t = it->ty - s->origin_y;
+	const GTex *big = big_of(it);
+	if (big) {
+		draw_big(big, 0, 0, it->tw, it->th, l, t, l + it->tw, t + it->th, x, y, xs, ys, rot, cols);
+		return;
+	}
 	quad_tf(it->tex, it->sx, it->sy, it->sw, it->sh, l, t, l + it->tw, t + it->th, x, y, xs, ys, rot, cols);
 }
 
@@ -931,6 +1137,11 @@ static void draw_sprite_part_(int spr, double sub, double left, double top, doub
 	double kx = (double)it->sw / it->tw, ky = (double)it->sh / it->th;
 	int sx = it->sx + (int)((l - it->tx) * kx), sy = it->sy + (int)((t - it->ty) * ky);
 	int sw = (int)((r - l) * kx), sh = (int)((b - t) * ky);
+	const GTex *big = big_of(it);
+	if (big) {
+		draw_big(big, sx, sy, sw, sh, l - left, t - top, r - left, b - top, x, y, xs, ys, 0, cols);
+		return;
+	}
 	quad_tf(it->tex, sx, sy, sw, sh, l - left, t - top, r - left, b - top, x, y, xs, ys, 0, cols);
 }
 
@@ -974,6 +1185,7 @@ typedef struct {
 	int sep;
 	int line_h;
 	int big;              /* sprite fonts: widest glyph, the advance of unmapped characters */
+	struct TFont *t;      /* fonts from a .ttf file (font_add) */
 } RFont;
 
 static RFont *fonts;
@@ -1044,6 +1256,172 @@ static int sprite_glyph(RFont *F, int ch)
 	return -1;
 }
 
+/* ---- fonts from .ttf files: font_add, for the languages with other letters. Characters are
+ * drawn into 256x256 pages the first time a text has them. The rows that changed are written to
+ * the page's texture before the text is drawn (tfont_ready). The texture itself is never
+ * replaced: doing that while it was in use made Vita3K stop. */
+typedef struct { int ch, page, yoff; Glyph g; } TGlyph;   /* ch -1 = free slot; page -1 = blank */
+typedef struct TFont {
+	Ttf *ttf;
+	char path[256];
+	double size;          /* in points */
+	float scale;
+	int ascent;
+	bool aa;
+	TGlyph *tab;          /* hash table */
+	int cap, n;
+	struct { uint8_t *px; int item, y0, y1; } page[64];   /* y0..y1: rows not on the GPU yet */
+	int npages, px, py, rowh;
+} TFont;
+enum { TPAGE = 256 };
+static bool font_aa = true;   /* font_add_enable_aa */
+
+static TGlyph *tfont_slot(TFont *t, int ch)
+{
+	uint32_t k = ((uint32_t)ch * 0x9E3779B1u >> 8) & (uint32_t)(t->cap - 1);
+	while (t->tab[k].ch != -1 && t->tab[k].ch != ch)
+		k = (k + 1) & (uint32_t)(t->cap - 1);
+	return &t->tab[k];
+}
+
+static const TGlyph *tfont_glyph(TFont *t, int ch)
+{
+	TGlyph *e = tfont_slot(t, ch);
+	if (e->ch == ch)
+		return e;
+	if ((t->n + 1) * 2 > t->cap) {
+		TGlyph *old = t->tab;
+		int oc = t->cap;
+		TGlyph *nt = malloc((size_t)oc * 2 * sizeof *nt);
+		if (!nt)
+			return e;
+		t->cap = oc * 2;
+		t->tab = nt;
+		for (int i = 0; i < t->cap; i++)
+			nt[i].ch = -1;
+		for (int i = 0; i < oc; i++)
+			if (old[i].ch != -1)
+				*tfont_slot(t, old[i].ch) = old[i];
+		free(old);
+		e = tfont_slot(t, ch);
+	}
+	t->n++;
+	memset(e, 0, sizeof *e);
+	e->ch = ch;
+	e->page = -1;
+	int gi = ttf_glyph(t->ttf, ch);
+	bool missing = !gi;
+	if (missing)
+		gi = ttf_glyph(t->ttf, ' ');
+	e->g.ch = ch;
+	e->g.shift = (int)lround(ttf_advance(t->ttf, gi) * t->scale);
+	if (missing)
+		return e;
+	int x, y, w, h;
+	uint8_t *px = ttf_render(t->ttf, gi, t->scale, &x, &y, &w, &h);
+	if (!px)
+		return e;
+	if (w + 2 > TPAGE || h + 2 > TPAGE) {
+		free(px);
+		return e;
+	}
+	if (!t->npages || t->px + w + 1 > TPAGE) {
+		t->px = 1;
+		t->py += t->rowh;
+		t->rowh = 0;
+	}
+	if (!t->npages || t->py + h + 1 > TPAGE) {
+		uint8_t *p = t->npages < 64 ? calloc(TPAGE, TPAGE) : NULL;
+		if (!p) {
+			free(px);
+			return e;
+		}
+		int it = item_new();
+		gd->items[it] = (TexItem){ 0, 0, TPAGE, TPAGE, 0, 0, TPAGE, TPAGE, TPAGE, TPAGE, gtex_new(TPAGE, TPAGE, 0) };
+		t->page[t->npages].px = p;
+		t->page[t->npages].item = it;
+		t->npages++;
+		t->px = t->py = 1;
+		t->rowh = 0;
+	}
+	e->page = t->npages - 1;
+	uint8_t *dst = t->page[e->page].px + t->py * TPAGE + t->px;
+	for (int j = 0; j < h; j++)
+		for (int i = 0; i < w; i++) {
+			uint8_t v = px[j * w + i];
+			dst[j * TPAGE + i] = t->aa ? v : v >= 128 ? 255 : 0;
+		}
+	free(px);
+	if (t->page[e->page].y1 == t->page[e->page].y0)
+		t->page[e->page].y0 = t->py;
+	if (t->py + h > t->page[e->page].y1)
+		t->page[e->page].y1 = t->py + h;
+	e->g.x = t->px;
+	e->g.y = t->py;
+	e->g.w = w;
+	e->g.h = h;
+	e->g.offset = x;
+	e->yoff = t->ascent + y;
+	t->px += w + 1;
+	if (h + 1 > t->rowh)
+		t->rowh = h + 1;
+	return e;
+}
+
+/* makes the characters of a text ready: no page changes while it is being drawn */
+static void tfont_ready(RFont *F, const char *text)
+{
+	if (!F || !F->t)
+		return;
+	TFont *t = F->t;
+	while (*text)
+		tfont_glyph(t, utf8_next(&text));
+	for (int i = 0; i < t->npages; i++) {
+		if (t->page[i].y0 == t->page[i].y1 || !g_render_enabled)
+			continue;
+		GTex *g = &gtex[gd->items[t->page[i].item].tex];
+		if (g->gfx) {
+			int y = t->page[i].y0, h = t->page[i].y1 - y;
+			uint8_t *rows = malloc((size_t)h * TPAGE);
+			if (rows) {
+				memcpy(rows, t->page[i].px + y * TPAGE, (size_t)h * TPAGE);
+				gfx_tex_rows_p8(g->gfx, y, h, rows);
+				t->page[i].y0 = t->page[i].y1 = 0;
+			}
+			continue;
+		}
+		uint8_t *buf = malloc(1024 + TPAGE * TPAGE);
+		if (!buf)
+			continue;
+		for (int k = 0; k < 256; k++) {
+			const uint8_t c[4] = { 255, 255, 255, (uint8_t)k };
+			memcpy(buf + k * 4, c, 4);
+		}
+		memcpy(buf + 1024, t->page[i].px, TPAGE * TPAGE);
+		g->gfx = gfx_tex_create_p8_owned(TPAGE, TPAGE, buf);
+		t->page[i].y0 = t->page[i].y1 = 0;
+	}
+}
+
+static void tfont_free(TFont *t)
+{
+	for (int i = 0; i < t->npages; i++) {
+		GTex *g = &gtex[gd->items[t->page[i].item].tex];
+		if (g->gfx)
+			gfx_tex_free(g->gfx);
+		g->gfx = 0;
+		free(t->page[i].px);
+	}
+	bool shared = false;
+	for (int i = 0; i < nfonts; i++)
+		if (fonts[i].used && fonts[i].t && fonts[i].t != t && fonts[i].t->ttf == t->ttf)
+			shared = true;
+	if (!shared)
+		ttf_close(t->ttf);
+	free(t->tab);
+	free(t);
+}
+
 static RFont *font_cur(void)
 {
 	if (draw_font >= 0 && draw_font < nfonts && fonts[draw_font].used)
@@ -1068,6 +1446,8 @@ static double glyph_adv(RFont *F, int ch)
 		TexItem *it = item_get(s->frames[f]);
 		return (it ? it->tw : s->width) + F->sep;
 	}
+	if (F->t)
+		return tfont_glyph(F->t, ch)->g.shift;
 	FontDef *d = &gd->fonts[F->def];
 	const Glyph *g = def_glyph(d, ch);
 	if (!g)
@@ -1185,12 +1565,22 @@ static void draw_glyph(RFont *F, int ch, double gx, double gy, double x, double 
 		quad_tf(it->tex, it->sx, it->sy, it->sw, it->sh, l, t, l + it->tw, t + it->th, x, y, xs, ys, rot, cols);
 		return;
 	}
-	FontDef *d = &gd->fonts[F->def];
-	const Glyph *g = def_glyph(d, ch);
-	TexItem *it = item_get(d->item);
+	const Glyph *g;
+	TexItem *it;
+	int yoff = 0;
+	if (F->t) {
+		const TGlyph *e = tfont_glyph(F->t, ch);
+		g = &e->g;
+		it = e->page >= 0 ? item_get(F->t->page[e->page].item) : NULL;
+		yoff = e->yoff;
+	} else {
+		FontDef *d = &gd->fonts[F->def];
+		g = def_glyph(d, ch);
+		it = item_get(d->item);
+	}
 	if (!g || !it || g->w <= 0 || g->h <= 0)
 		return;
-	double l = gx + g->offset, t = gy;
+	double l = gx + g->offset, t = gy + yoff;
 	quad_tf(it->tex, it->sx + g->x - it->tx, it->sy + g->y - it->ty, g->w, g->h,
 	        l, t, l + g->w, t + g->h, x, y, xs, ys, rot, cols);
 }
@@ -1203,6 +1593,7 @@ static void draw_text_full(double x, double y, const char *text, double sep, dou
 	RFont *F = font_cur();
 	if (!F)
 		return;
+	tfont_ready(F, text);
 	Line *L, one, *heap = NULL;
 	int n = 1;
 	if (maxw <= 0 && one_line(text)) {
@@ -1254,6 +1645,7 @@ void draw_text_wobble(double x, double y, const char *text, double dy_odd, doubl
 	GfxVert v[MAXQ * 6];
 	int nv = 0, vtex = -1, j = 0;
 	double lh = font_line_h(F);
+	tfont_ready(F, text);
 	double top = draw_valign == 1 ? floor(-lh / 2) : draw_valign == 2 ? floor(-lh) : 0;
 	while (*text) {
 		int ch = utf8_next(&text);
@@ -1276,6 +1668,17 @@ void draw_text_wobble(double x, double y, const char *text, double dy_odd, doubl
 				h = it->th;
 				sx = it->sx;
 				sy = it->sy;
+			}
+		} else if (F && F->t) {
+			const TGlyph *e = tfont_glyph(F->t, ch);
+			it = e->page >= 0 ? item_get(F->t->page[e->page].item) : NULL;
+			if (it) {
+				l = gx + e->g.offset;
+				t = top + e->yoff;
+				w = e->g.w;
+				h = e->g.h;
+				sx = e->g.x;
+				sy = e->g.y;
 			}
 		} else if (F) {
 			FontDef *d = &gd->fonts[F->def];
@@ -1384,7 +1787,6 @@ static void surf_release(Surface *s)
 typedef struct { int surf; Proj proj; } TargetEnt;
 static TargetEnt tstack[32];
 static int tsp;
-static int cur_target_surf = -1;   /* -1 = window */
 static int base_target = -1;       /* target of the current draw phase */
 static Proj base_proj;
 
@@ -1466,6 +1868,34 @@ static int shader_handle(int sh)
 			"\tsource = mix(source, pt_new, step(-0.5, pt_hit));\n"
 			"\tgl_FragColor = source * v_vColour;\n"
 			"}\n";
+		/* shd_outline (the text of Japanese, Russian and other languages with their own fonts):
+		 * the original walks two rings of neighbours with sin/cos and a break inside nested
+		 * loops; Vita3K stops on that. Same nine neighbours here as fixed offsets, last ones
+		 * first, so the neighbour that wins is the one the original found first. */
+		static const char outline_main[] =
+			"float pt_near(vec2 o, float was)\n"
+			"{\n"
+			"\tvec2 p = v_vTexcoord + o * size;\n"
+			"\tfloat a = v_vColour.a * texture2D(gm_BaseTexture, p).a;\n"
+			"\tvec2 in_b = step(uvs.xy, p) * step(p, uvs.zw);\n"
+			"\ta *= in_b.x * in_b.y;\n"
+			"\treturn a > 0.0 ? a : was;\n"
+			"}\n"
+			"void main()\n"
+			"{\n"
+			"\tvec4 col = v_vColour * texture2D(gm_BaseTexture, v_vTexcoord);\n"
+			"\tfloat pt_a = 0.0;\n"
+			"\tpt_a = pt_near(vec2(0.000000, 1.000000), pt_a);\n"
+			"\tpt_a = pt_near(vec2(-1.000000, 0.000000), pt_a);\n"
+			"\tpt_a = pt_near(vec2(0.000000, -1.000000), pt_a);\n"
+			"\tpt_a = pt_near(vec2(1.000000, 0.000000), pt_a);\n"
+			"\tpt_a = pt_near(vec2(0.309017, -0.048943), pt_a);\n"
+			"\tpt_a = pt_near(vec2(-0.809017, -0.412215), pt_a);\n"
+			"\tpt_a = pt_near(vec2(-0.809017, -1.587785), pt_a);\n"
+			"\tpt_a = pt_near(vec2(0.309017, -1.951057), pt_a);\n"
+			"\tpt_a = pt_near(vec2(1.000000, -1.000000), pt_a);\n"
+			"\tgl_FragColor = (col.a <= 0.0 && pt_a > 0.0) ? vec4(oColor, pt_a) : vec4(col.rgb * col.a, col.a);\n"
+			"}\n";
 		char *patched = NULL;
 		const bool pal_shader = fs && strstr(fs, pal_marker);
 		const char *main_at = pal_rewrite && fs && strstr(fs, pal_marker) ? strstr(fs, "void main()") : NULL;
@@ -1476,6 +1906,14 @@ static int shader_handle(int sh)
 			memcpy(patched + pre, pal_main, sizeof(pal_main));
 			fs = patched;
 			fprintf(stderr, "[draw] %s: palette search rewritten for the Vita GPU\n", d->name);
+		}
+		main_at = fs && !patched && !strcmp(d->name, "shd_outline") && strstr(fs, "rad_circle") ? strstr(fs, "void main()") : NULL;
+		if (main_at) {
+			size_t pre = (size_t)(main_at - fs);
+			patched = malloc(pre + sizeof(outline_main));
+			memcpy(patched, fs, pre);
+			memcpy(patched + pre, outline_main, sizeof(outline_main));
+			fs = patched;
 		}
 		log[0] = 0;
 #ifdef PT_VITA
@@ -2556,6 +2994,58 @@ BI(sprite_create_from_surface)
 	*ret = rv_real(gd->nsprites++);
 }
 
+/* sprite_add(file, frames, removeback, smooth, xorig, yorig): one frame (all the game asks for,
+ * besides the strips of a fan translation's picture fonts, which are not supported) */
+BI(sprite_add)
+{
+	UNUSED;
+	char path[1024];
+	int w, h, frames = (int)I(1);
+	long len = 0;
+	size_t bytes = 0;
+	*ret = rv_real(-1);
+	path_for_read(S(0), path, sizeof path);
+	uint64_t t0 = plat_time_us();
+	FILE *f = frames <= 1 ? fopen(path, "rb") : NULL;
+	uint8_t *d = NULL;
+	if (f) {
+		fseek(f, 0, SEEK_END);
+		len = ftell(f);
+		fseek(f, 0, SEEK_SET);
+		d = len > 0 ? malloc(len) : NULL;
+		if (d && fread(d, 1, len, f) != (size_t)len)
+			len = 0;
+		fclose(f);
+	}
+	BigPic *big = d && png_size(d, len, &w, &h) ? big_load(d, len, w, h, &bytes) : NULL;
+	free(d);
+	if (!big) {
+		fprintf(stderr, "[sprite_add] %s: %s\n", S(0), frames > 1 ? "more than one frame" : "cannot be loaded");
+		return;
+	}
+	fprintf(stderr, "[sprite_add] %s: %dx%d, %u KB as tiles, %.0f ms\n", S(0), w, h, (unsigned)(bytes / 1024),
+	        (plat_time_us() - t0) / 1000.0);
+	int tex = gtex_new(w, h, 0), it = item_new();
+	gtex[tex].big = big;
+	gd->items[it] = (TexItem){ 0, 0, w, h, 0, 0, w, h, w, h, tex };
+	gd->sprites = realloc(gd->sprites, (gd->nsprites + 1) * sizeof(Sprite));
+	Sprite *sp = &gd->sprites[gd->nsprites];
+	memset(sp, 0, sizeof(*sp));
+	sp->name = "__file_sprite";
+	sp->width = w;
+	sp->height = h;
+	sp->origin_x = (int)I(4);
+	sp->origin_y = (int)I(5);
+	sp->bbox_right = w - 1;
+	sp->bbox_bottom = h - 1;
+	sp->nframes = 1;
+	sp->speed = 1;
+	sp->speed_type = 1;
+	sp->frames = malloc(sizeof(int));
+	sp->frames[0] = it;
+	*ret = rv_real(gd->nsprites++);
+}
+
 BI(sprite_delete)
 {
 	UNUSED;
@@ -2565,6 +3055,13 @@ BI(sprite_delete)
 		if (it && it->tex >= gd->npages && it->tex < ngtex && gtex[it->tex].gfx) {
 			gfx_tex_free(gtex[it->tex].gfx);
 			gtex[it->tex].gfx = 0;
+		}
+		s->nframes = 0;
+	} else if (s && strcmp(s->name, "__file_sprite") == 0 && s->nframes > 0) {
+		TexItem *it = item_get(s->frames[0]);
+		if (it && big_of(it)) {
+			big_free(gtex[it->tex].big);
+			gtex[it->tex].big = NULL;
 		}
 		s->nframes = 0;
 	}
@@ -2662,13 +3159,13 @@ BI(font_get_info)
 	VM *v = vm;
 	#define SETF(key, val) vm_map_set(&o->vars, name_id(v->data, key, true), val)
 	SETF("spriteIndex", rv_real(F->sprite_font ? F->sprite : -1));
-	SETF("size", rv_real(F->sprite_font ? font_line_h(F) : fabs(gd->fonts[F->def].size)));
-	SETF("name", rv_str(F->sprite_font ? "" : gd->fonts[F->def].name));
+	SETF("size", rv_real(F->sprite_font ? font_line_h(F) : F->t ? F->t->size : fabs(gd->fonts[F->def].size)));
+	SETF("name", rv_str(F->sprite_font ? "" : F->t ? F->t->path : gd->fonts[F->def].name));
 	SETF("bold", rv_bool(false));
 	SETF("italic", rv_bool(false));
 	SETF("sdfEnabled", rv_bool(false));
-	SETF("ascender", rv_real(F->sprite_font ? 0 : gd->fonts[F->def].ascender));
-	SETF("ascenderOffset", rv_real(F->sprite_font ? 0 : gd->fonts[F->def].ascender_offset));
+	SETF("ascender", rv_real(F->sprite_font ? 0 : F->t ? F->t->ascent : gd->fonts[F->def].ascender));
+	SETF("ascenderOffset", rv_real(F->sprite_font || F->t ? 0 : gd->fonts[F->def].ascender_offset));
 	#undef SETF
 	*ret = rv_obj(o);
 	obj_release(o);
@@ -2721,6 +3218,90 @@ BI(font_add_sprite)
 	*ret = rv_real(f);
 }
 
+BI(font_add_enable_aa) { UNUSED; font_aa = B(0); *ret = rv_undef(); }
+
+extern char g_lang_file[256];   /* builtins_core.c: the language file read last */
+
+/* the outlines of every character the language's text has are read now, while the game shows
+ * its loading picture, rather than one by one when they first appear */
+static void ttf_prefetch(Ttf *t)
+{
+	char path[1024];
+	if (!g_lang_file[0])
+		return;
+	path_for_read(g_lang_file, path, sizeof path);
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return;
+	fseek(f, 0, SEEK_END);
+	long len = ftell(f);
+	fseek(f, 0, SEEK_SET);
+	char *d = len > 0 ? malloc(len + 4) : NULL;
+	uint8_t *seen = calloc(1, 0x10000 / 8);
+	int *chars = malloc(0x10000 * sizeof *chars / 4), n = 0;
+	if (d && seen && chars) {
+		len = (long)fread(d, 1, len, f);
+		d[len] = 0;
+		const char *p = d;
+		while (*p && n < 0x10000 / 4) {
+			int c = utf8_next(&p);
+			if (c > 32 && c < 0x10000 && !(seen[c >> 3] >> (c & 7) & 1)) {
+				seen[c >> 3] |= (uint8_t)(1 << (c & 7));
+				chars[n++] = c;
+			}
+		}
+		ttf_want(t, chars, n);
+	}
+	fclose(f);
+	free(d);
+	free(seen);
+	free(chars);
+}
+
+/* font_add(file, size, bold, italic, first, last): GameMaker makes the characters of a .ttf as
+ * they are needed, also those outside first..last */
+BI(font_add)
+{
+	UNUSED;
+	*ret = rv_real(-1);
+	char path[1024];
+	path_for_read(S(0), path, sizeof path);
+	uint64_t t0 = plat_time_us();
+	Ttf *ttf = NULL;
+	for (int i = 0; i < nfonts && !ttf; i++)
+		if (fonts[i].used && fonts[i].t && strcmp(fonts[i].t->path, S(0)) == 0)
+			ttf = fonts[i].t->ttf;
+	bool fresh = !ttf;
+	if (fresh && (ttf = ttf_open(path)) != NULL)
+		ttf_prefetch(ttf);
+	TFont *t = ttf ? calloc(1, sizeof *t) : NULL;
+	if (!t) {
+		fprintf(stderr, "[font_add] %s: cannot be loaded\n", S(0));
+		return;
+	}
+	int upm, asc, desc, gap;
+	ttf_metrics(ttf, &upm, &asc, &desc, &gap);
+	t->ttf = ttf;
+	snprintf(t->path, sizeof t->path, "%s", S(0));
+	t->size = R(1);
+	t->scale = (float)(t->size * 96 / 72 / upm);
+	t->ascent = (int)ceil(asc * t->scale);
+	t->aa = font_aa;
+	t->cap = 256;
+	t->tab = malloc(t->cap * sizeof *t->tab);
+	for (int i = 0; i < t->cap; i++)
+		t->tab[i].ch = -1;
+	int f = font_new();
+	RFont *F = &fonts[f];
+	memset(F, 0, sizeof *F);
+	F->used = true;
+	F->t = t;
+	F->line_h = t->ascent + (int)ceil(-desc * t->scale);
+	fprintf(stderr, "[font_add] %s, %g points%s: line height %d, %.0f ms\n", S(0), t->size, t->aa ? "" : " (no smoothing)",
+	        F->line_h, (plat_time_us() - t0) / 1000.0);
+	*ret = rv_real(f);
+}
+
 BI(font_delete)
 {
 	UNUSED;
@@ -2728,6 +3309,9 @@ BI(font_delete)
 	if (f >= gd->nfonts && f < nfonts && fonts[f].used) {
 		free(fonts[f].map);
 		fonts[f].map = NULL;
+		if (fonts[f].t)
+			tfont_free(fonts[f].t);
+		fonts[f].t = NULL;
 		fonts[f].used = false;
 	}
 	*ret = rv_undef();
@@ -2857,7 +3441,18 @@ BI(draw_healthbar)
 }
 
 BI(draw_clear) { UNUSED; gfx_clear((uint32_t)I(0), 1); *ret = rv_undef(); }
-BI(draw_clear_alpha) { UNUSED; gfx_clear((uint32_t)I(0), (float)R(1)); *ret = rv_undef(); }
+BI(draw_clear_alpha)
+{
+	UNUSED;
+	gfx_clear((uint32_t)I(0), (float)R(1));
+	Surface *s = cur_target_surf > 0 ? surf_get(cur_target_surf) : NULL;
+	cov.valid = s && R(1) <= 0 && s->w <= COV_W * 8 && s->h <= COV_H * 8;
+	if (cov.valid) {
+		cov.surf = cur_target_surf;
+		memset(cov.c, 0, sizeof cov.c);
+	}
+	*ret = rv_undef();
+}
 
 /* ----------------------------------------------------------- surfaces */
 
@@ -2976,6 +3571,31 @@ static void draw_surf(int64_t id, double x, double y, double xs, double ys, doub
 	if (!s)
 		return;
 	uint32_t c = rgba(col, a), cols[4] = { c, c, c, c };
+	if (cov.valid && cov.surf == id && cur_target_surf != id && rot == 0 && cur_shader >= 0 &&
+	    strcmp(gd->shaders[cur_shader].name, "shd_outline") == 0) {
+		int nx = (s->w + 7) >> 3, ny = (s->h + 7) >> 3;
+		for (int j = 0; j < ny; j++) {
+			for (int i = 0; i < nx; i++) {
+				if (cov.c[j][i] != 1)
+					continue;
+				int e = i + 1, k = j + 1;
+				while (e < nx && cov.c[j][e] == 1)
+					e++;
+				/* downwards as long as the same squares are set */
+				while (k < ny && !memcmp(&cov.c[k][i], &cov.c[j][i], (size_t)(e - i)))
+					k++;
+				for (int m = j; m < k; m++)
+					memset(&cov.c[m][i], 2, (size_t)(e - i));
+				int l = i * 8, t = j * 8, w = e * 8 < s->w ? e * 8 - l : s->w - l, h = k * 8 < s->h ? k * 8 - t : s->h - t;
+				quad_tf(s->tex, l, t, w, h, l, t, l + w, t + h, x, y, xs, ys, 0, cols);
+				i = e - 1;
+			}
+		}
+		for (int j = 0; j < ny; j++)
+			for (int i = 0; i < nx; i++)
+				cov.c[j][i] = cov.c[j][i] != 0;
+		return;
+	}
 	quad_tf(s->tex, 0, 0, s->w, s->h, 0, 0, s->w, s->h, x, y, xs, ys, rot, cols);
 }
 
@@ -3021,7 +3641,14 @@ BI(shader_set)
 BI(shader_reset) { UNUSED; cur_shader = -1; gfx_shader_use(0); *ret = rv_undef(); }
 BI(shader_current) { UNUSED; *ret = rv_real(cur_shader); }
 BI(shader_is_compiled) { UNUSED; *ret = rv_bool(shader_handle((int)I(0)) != 0); }
-BI(shader_get_uniform) { UNUSED; *ret = rv_real(gfx_shader_uniform(shader_handle((int)I(0)), S(1))); }
+BI(shader_get_uniform)
+{
+	UNUSED;
+	int loc = gfx_shader_uniform(shader_handle((int)I(0)), S(1));
+	if (strcmp(S(1), "sprite_UVs") == 0)
+		spr_uvs_loc = loc;
+	*ret = rv_real(loc);
+}
 BI(shader_get_sampler_index) { UNUSED; *ret = rv_real(gfx_shader_uniform(shader_handle((int)I(0)), S(1))); }
 BI(shader_set_uniform_f)
 {
@@ -3031,6 +3658,8 @@ BI(shader_set_uniform_f)
 	if (n > 4) n = 4;
 	for (int i = 0; i < n; i++)
 		v[i] = (float)R(i + 1);
+	if (n == 4 && (int)I(0) == spr_uvs_loc)
+		memcpy(spr_uvs, v, sizeof spr_uvs);
 	if (n > 0)
 		gfx_uniform_f((int)I(0), n, v);
 	*ret = rv_undef();
@@ -3272,11 +3901,11 @@ const Builtin draw_builtins[] = {
 	REG(gpu_set_alphatestenable), REG(gpu_set_alphatestref),
 	REG(draw_sprite), REG(draw_sprite_ext), REG(draw_self), REG(draw_sprite_part), REG(draw_sprite_part_ext),
 	REG(draw_sprite_stretched), REG(draw_sprite_stretched_ext), REG(draw_sprite_tiled), REG(draw_sprite_tiled_ext),
-	REG(sprite_get_texture), REG(sprite_get_uvs), REG(sprite_create_from_surface), REG(sprite_delete),
+	REG(sprite_get_texture), REG(sprite_get_uvs), REG(sprite_create_from_surface), REG(sprite_add), REG(sprite_delete),
 	REG(draw_text), REG(draw_text_ext), REG(draw_text_transformed), REG(draw_text_ext_transformed),
 	REG(draw_text_colour), { "draw_text_color", bi_draw_text_colour },
 	REG(string_width), REG(string_height), REG(string_width_ext), REG(string_height_ext),
-	REG(font_add_sprite_ext), REG(font_add_sprite), REG(font_get_info), REG(font_delete), REG(font_exists),
+	REG(font_add), REG(font_add_enable_aa), REG(font_add_sprite_ext), REG(font_add_sprite), REG(font_get_info), REG(font_delete), REG(font_exists),
 	REG(draw_rectangle), REG(draw_rectangle_colour), { "draw_rectangle_color", bi_draw_rectangle_colour },
 	REG(draw_line), REG(draw_line_width), REG(draw_line_colour), { "draw_line_color", bi_draw_line_colour },
 	REG(draw_circle), REG(draw_circle_colour), { "draw_circle_color", bi_draw_circle_colour },

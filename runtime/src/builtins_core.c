@@ -1708,9 +1708,12 @@ BI(string_split)
 typedef struct { char *data; long len, pos; } TextFile;
 static TextFile *text_files[32];
 
+char g_lang_file[256];   /* the language file read last, for font_add (draw.c) */
 BI(file_text_open_read)
 {
 	UNUSED;
+	if (strncmp(S(0), "lang/", 5) == 0)
+		snprintf(g_lang_file, sizeof g_lang_file, "%s", S(0));
 	char p[1024];
 	path_for_read(S(0), p, sizeof(p));
 	long len;
